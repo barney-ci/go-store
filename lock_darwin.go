@@ -15,6 +15,8 @@ import (
 
 var ErrWouldBlock = &likeError{Err: errWouldBlock, Like: unix.EWOULDBLOCK}
 
+var errLockWouldBlock = wrapSyscallError("flock", ErrWouldBlock)
+
 // Darwin doesn't seem to provide a way to interrupt a lock properly; even if
 // were to send a Mach exception to the current Mach thread, this ends up not
 // playing well with the Go runtime, which isn't expecting this.
@@ -38,7 +40,7 @@ func lock(f OSFile, flags lockFlag) error {
 	case err == nil:
 		return nil
 	case err == unix.EWOULDBLOCK:
-		return wrapSyscallError("flock", ErrWouldBlock)
+		return errLockWouldBlock
 	default:
 		return wrapSyscallError("flock", err)
 	}
@@ -48,12 +50,16 @@ func unlock(f OSFile) error {
 	return wrapSyscallError("flock", unix.Flock(int(f.Fd()), unix.LOCK_UN))
 }
 
-func lockGetThread() (any, error) {
-	return nil, nil
+// The types and functions below are unused in practice, but are there to compile.
+
+type threadID int
+
+func lockGetThread() (threadID, error) {
+	return 0, nil
 }
 
-func lockCloseThread(any) {}
+func lockCloseThread(threadID) {}
 
-func lockInterrupt(pidtid any) error {
+func lockInterrupt(threadID) error {
 	return nil
 }

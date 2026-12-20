@@ -113,78 +113,42 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 
 	preLock(f, flags)
 
-	select {
-	case <-ctx.Done():
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Try a non-blocking lock first. An uncontended lock then never needs a
+	// canceller.
+	//
+	// Note that a failed conversion (shared to exclusive, or back) has dropped
+	// f's old lock already. This is because flock(2) drops it before taking
+	// the new one. The blocking lock below drops it too, and on Windows,
+	// preLock did.
+	//
+	// A non-blocking lock call can still sleep on a network or FUSE
+	// filesystem, and SIGURG then interrupts it.
+	nonblock := flags &^ lockBlock
+	err := lock(f, nonblock)
+	for err == errLockInterrupted && ctx.Err() == nil {
+		err = lock(f, nonblock)
+	}
+	if err == errLockInterrupted {
 		return ctx.Err()
-	default:
+	}
+	if (flags&lockBlock) == 0 || err != errLockWouldBlock {
+		return err
 	}
 
-	if !systemHasInterruptibleLocks {
-		return interruptibleLockFallback(ctx, f, flags)
-	}
+	// Done is nil for a ctx that can never be cancelled, such as
+	// context.Background.
+	if ctx.Done() != nil {
+		if !systemHasInterruptibleLocks {
+			return interruptibleLockFallback(ctx, f, flags)
+		}
 
-	if (flags & lockBlock) != 0 {
-		// If this call is blocking, we have to do extra work to handle the cancellation case.
-
-		// This chan gets closed on function return later on
-		done := make(chan struct{})
-
-		// This chan gets closed when the cancel goroutine is done
-		canceldone := make(chan struct{})
-
-		// This flag is up from just before the thread checks ctx for the first
-		// time until the lock call returns for the last time.
-		var waiting atomic.Bool
-
-		// We _must_ start this goroutine out of the LockOSThread block, otherwise
-		// it'll just cancel itself in the go runtime, which panics
-		cancelchan := make(chan func() error, 1)
-		go func() {
-			cancelfn := <-cancelchan
-			defer close(canceldone)
-
-			select {
-			case <-done:
-				return
-			case <-ctx.Done():
-			}
-
-			// The thread raises waiting before it checks ctx. So when we find it
-			// down, the thread either sees ctx end on its own and never blocks, or
-			// it's done with the lock call already. Either way, there's nothing to
-			// interrupt.
-			//
-			// When we find it up, the thread might not be in the lock call yet.
-			// An interrupt then does nothing, and the thread goes on to block in
-			// the call anyway. So we keep interrupting it while waiting is up. The
-			// first interrupt almost always finds it in the call already. When it
-			// doesn't, we try again a little later, and wait longer each time.
-			//
-			// Note that interrupting the thread after the lock call returned is
-			// harmless. This is because the thread stays locked to the calling
-			// goroutine until this goroutine is done.
-			delay := 10 * time.Microsecond
-			var timer *time.Timer
-			for waiting.Load() {
-				if err := cancelfn(); err != nil {
-					panic(fmt.Errorf("Could not interrupt blocked lock call: %w", err))
-				}
-				if timer == nil {
-					timer = time.NewTimer(delay)
-					defer timer.Stop()
-				} else {
-					timer.Reset(delay)
-				}
-				select {
-				case <-done:
-					return
-				case <-timer.C:
-				}
-				if delay < 10*time.Millisecond {
-					delay *= 2
-				}
-			}
-		}()
+		// We _must_ start the canceller goroutine out of the LockOSThread block,
+		// otherwise it'll just cancel itself in the go runtime, which panics
+		c := getCanceller()
 
 		// Force the goroutine to stay on the same thread; this is necessary because
 		// we want to ensure the thread that executes the system call is the one
@@ -197,33 +161,25 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 
 		thread, err := lockGetThread()
 		if err != nil {
+			c.release()
 			return err
 		}
 		defer lockCloseThread(thread)
 
-		// Signal the cancel goroutine to no longer cancel the thread, and wait for it to
-		// exit _before_ unlocking the OS thread.
-		defer func() {
-			close(done)
-			<-canceldone
-		}()
+		// Signal the canceller to no longer cancel the thread, and wait for it
+		// to be done _before_ closing the thread handle and unlocking the OS
+		// thread.
+		defer c.finish()
 
-		cancelchan <- func() error {
-			return lockInterrupt(thread)
-		}
-
-		waiting.Store(true)
-		defer waiting.Store(false)
+		c.start(ctx, thread)
 	}
 
 	for {
 		// We check ctx right before each lock call. A cancel that comes before
 		// the thread blocks then needs no interrupt. After an interrupt, this
 		// tells a cancel from a spurious wakeup.
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		err := lock(f, flags)
@@ -238,14 +194,118 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 	}
 }
 
+// canceller interrupts a thread blocked in a lock call once the call's ctx is
+// done. We reuse cancellers across calls. This is because starting a
+// goroutine allocates.
+//
+// jobs and done are unbuffered, and cancel receives from done exactly once
+// per job. So once the send on done returns, the canceller won't interrupt
+// that thread again.
+type canceller struct {
+	jobs    chan cancelJob
+	done    chan struct{}
+	waiting atomic.Bool
+	timer   *time.Timer
+}
+
+type cancelJob struct {
+	ctx    context.Context
+	thread threadID
+}
+
+// idleCancellers is a free list of cancellers. Its capacity bounds how many
+// goroutines stay blocked in run while no lock call needs them.
+var idleCancellers = make(chan *canceller, runtime.GOMAXPROCS(0))
+
+func getCanceller() *canceller {
+	select {
+	case c := <-idleCancellers:
+		return c
+	default:
+	}
+
+	c := &canceller{
+		jobs: make(chan cancelJob),
+		done: make(chan struct{}),
+	}
+	go c.run()
+	return c
+}
+
+func (c *canceller) release() {
+	select {
+	case idleCancellers <- c:
+	default:
+		close(c.jobs)
+	}
+}
+
+func (c *canceller) start(ctx context.Context, thread threadID) {
+	c.jobs <- cancelJob{ctx: ctx, thread: thread}
+	c.waiting.Store(true)
+}
+
+func (c *canceller) finish() {
+	c.waiting.Store(false)
+	c.done <- struct{}{}
+	c.release()
+}
+
+func (c *canceller) run() {
+	for job := range c.jobs {
+		c.cancel(job)
+	}
+}
+
+func (c *canceller) cancel(job cancelJob) {
+	select {
+	case <-c.done:
+		return
+	case <-job.ctx.Done():
+	}
+
+	// interruptibleLock sets waiting before it checks ctx. When waiting is
+	// clear, its next check of ctx returns the error, or its last lock call
+	// has returned already.
+	//
+	// When it's set, the thread may not be in the lock call yet, and an
+	// interrupt delivered before the system call is lost. We resend it,
+	// backing off, until waiting clears.
+	//
+	// Note that an interrupt after the lock call returned is harmless. This is
+	// because the thread stays locked to its goroutine until we receive from
+	// done.
+	delay := 10 * time.Microsecond
+	for c.waiting.Load() {
+		if err := lockInterrupt(job.thread); err != nil {
+			panic(fmt.Errorf("Could not interrupt blocked lock call: %w", err))
+		}
+		if c.timer == nil {
+			c.timer = time.NewTimer(delay)
+		} else {
+			c.timer.Reset(delay)
+		}
+		select {
+		case <-c.done:
+			// Under the timer semantics go 1.19 in go.mod selects, Reset
+			// doesn't discard a tick already in C.
+			if !c.timer.Stop() {
+				<-c.timer.C
+			}
+			return
+		case <-c.timer.C:
+		}
+		if delay < 10*time.Millisecond {
+			delay *= 2
+		}
+	}
+	<-c.done
+}
+
 // interruptibleLockFallback falls back to a leaking goroutine approach
 // on systems that do not support lock interrupts. This isn't great, of course,
 // but allows the library to remain functional on these systems.
 func interruptibleLockFallback(ctx context.Context, f OSFile, flags lockFlag) error {
-	if (flags & lockBlock) == 0 {
-		return lock(f, flags)
-	}
-
 	done := make(chan error, 1)
 	go func() {
 		done <- lock(f, flags)

@@ -18,6 +18,8 @@ import (
 
 var ErrWouldBlock = errWouldBlock
 
+var errLockWouldBlock = wrapSyscallError("LockFileEx", ErrWouldBlock)
+
 var procCancelSynchronousIo = windows.MustLoadDLL("kernel32.dll").MustFindProc("CancelSynchronousIo")
 
 const systemHasInterruptibleLocks = true
@@ -61,7 +63,7 @@ func lock(f OSFile, flags lockFlag) error {
 	case err == windows.ERROR_OPERATION_ABORTED:
 		return errLockInterrupted
 	case err == windows.ERROR_LOCK_VIOLATION && (flags&lockBlock) == 0:
-		return wrapSyscallError("LockFileEx", ErrWouldBlock)
+		return errLockWouldBlock
 	default:
 		return wrapSyscallError("LockFileEx", err)
 	}
@@ -72,7 +74,9 @@ func unlock(f OSFile) error {
 	return wrapSyscallError("UnlockFileEx", windows.UnlockFileEx(windows.Handle(f.Fd()), 0, ^uint32(0), ^uint32(0), &overlapped))
 }
 
-func lockGetThread() (any, error) {
+type threadID windows.Handle
+
+func lockGetThread() (threadID, error) {
 	var thread windows.Handle
 	err := windows.DuplicateHandle(
 		windows.CurrentProcess(),
@@ -81,17 +85,17 @@ func lockGetThread() (any, error) {
 		&thread,
 		0, false, windows.DUPLICATE_SAME_ACCESS)
 	if err != nil {
-		return nil, wrapSyscallError("DuplicateHandle", err)
+		return 0, wrapSyscallError("DuplicateHandle", err)
 	}
-	return thread, nil
+	return threadID(thread), nil
 }
 
-func lockCloseThread(thread any) {
-	windows.CloseHandle(thread.(windows.Handle))
+func lockCloseThread(thread threadID) {
+	windows.CloseHandle(windows.Handle(thread))
 }
 
-func lockInterrupt(thread any) error {
-	err := cancelSynchronousIo(thread.(windows.Handle))
+func lockInterrupt(thread threadID) error {
+	err := cancelSynchronousIo(windows.Handle(thread))
 
 	// CancelSynchronousIo fails with ERROR_NOT_FOUND when the thread isn't
 	// in LockFileEx yet, or no longer is. Either way, there is nothing to

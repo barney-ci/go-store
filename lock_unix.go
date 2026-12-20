@@ -15,6 +15,8 @@ import (
 
 var ErrWouldBlock = &likeError{Err: errWouldBlock, Like: unix.EWOULDBLOCK}
 
+var errLockWouldBlock = wrapSyscallError("flock", ErrWouldBlock)
+
 const systemHasInterruptibleLocks = true
 
 const (
@@ -94,7 +96,7 @@ func lock(f OSFile, flags lockFlag) error {
 	case err == unix.EINTR:
 		return errLockInterrupted
 	case err == unix.EWOULDBLOCK:
-		return wrapSyscallError("flock", ErrWouldBlock)
+		return errLockWouldBlock
 	default:
 		return wrapSyscallError("flock", err)
 	}
@@ -104,15 +106,16 @@ func unlock(f OSFile) error {
 	return wrapSyscallError("flock", unix.Flock(int(f.Fd()), unix.LOCK_UN))
 }
 
-func lockGetThread() (any, error) {
-	pid := unix.Getpid()
-	tid := gettid()
-	return func() (int, int) { return pid, tid }, nil
+type threadID struct {
+	pid, tid int
 }
 
-func lockCloseThread(any) {}
+func lockGetThread() (threadID, error) {
+	return threadID{pid: unix.Getpid(), tid: gettid()}, nil
+}
 
-func lockInterrupt(pidtid any) error {
-	pid, tid := pidtid.(func() (int, int))()
-	return tgkill(pid, tid, signo)
+func lockCloseThread(threadID) {}
+
+func lockInterrupt(thread threadID) error {
+	return tgkill(thread.pid, thread.tid, signo)
 }
