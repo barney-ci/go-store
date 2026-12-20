@@ -10,6 +10,7 @@
 package store
 
 import (
+	"errors"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -90,5 +91,13 @@ func lockCloseThread(thread any) {
 }
 
 func lockInterrupt(thread any) error {
-	return cancelSynchronousIo(thread.(windows.Handle))
+	err := cancelSynchronousIo(thread.(windows.Handle))
+
+	// CancelSynchronousIo fails with ERROR_NOT_FOUND when the thread isn't
+	// in LockFileEx yet, or no longer is. Either way, there is nothing to
+	// cancel right now, and we get to try again later.
+	if errors.Is(err, windows.ERROR_NOT_FOUND) {
+		return nil
+	}
+	return err
 }

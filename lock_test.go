@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -177,6 +178,45 @@ func TestLock(t *testing.T) {
 				// OK
 			default:
 				t.Fatalf("Lock did not block")
+			}
+		}
+	})
+
+	t.Run("ContextRace", func(t *testing.T) {
+		t.Parallel()
+
+		locks := makeLockfiles(t, filepath.Join(t.TempDir(), "barney-ci-go-store-lock-test-3"), 2)
+
+		f1 := <-locks
+		if f1 == nil {
+			t.FailNow()
+		}
+		defer f1.Close()
+
+		f2 := <-locks
+		if f2 == nil {
+			t.FailNow()
+		}
+		defer f2.Close()
+
+		if err := Lock(context.Background(), f1); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cancel the context at different points around the start of the
+		// blocking lock. Some of these cancels land before the thread has
+		// entered the lock call, and none of them should get lost.
+		for i := 0; i < 1000; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			go func(n int) {
+				for j := 0; j < n; j++ {
+					runtime.Gosched()
+				}
+				cancel()
+			}(i % 50)
+
+			if err := Lock(ctx, f2); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Lock returned %v instead of %v", err, context.Canceled)
 			}
 		}
 	})

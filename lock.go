@@ -12,6 +12,8 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"sync/atomic"
+	"time"
 )
 
 var (
@@ -130,6 +132,10 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 		// This chan gets closed when the cancel goroutine is done
 		canceldone := make(chan struct{})
 
+		// This flag is up from just before the thread checks ctx for the first
+		// time until the lock call returns for the last time.
+		var waiting atomic.Bool
+
 		// We _must_ start this goroutine out of the LockOSThread block, otherwise
 		// it'll just cancel itself in the go runtime, which panics
 		cancelchan := make(chan func() error, 1)
@@ -139,21 +145,44 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 
 			select {
 			case <-done:
+				return
 			case <-ctx.Done():
-				// Double-check if we haven't already returned; we should only cancel
-				// should only be called when we're actually blocking on a lock.
+			}
+
+			// The thread raises waiting before it checks ctx. So when we find it
+			// down, the thread either sees ctx end on its own and never blocks, or
+			// it's done with the lock call already. Either way, there's nothing to
+			// interrupt.
+			//
+			// When we find it up, the thread might not be in the lock call yet.
+			// An interrupt then does nothing, and the thread goes on to block in
+			// the call anyway. So we keep interrupting it while waiting is up. The
+			// first interrupt almost always finds it in the call already. When it
+			// doesn't, we try again a little later, and wait longer each time.
+			//
+			// Note that interrupting the thread after the lock call returned is
+			// harmless. This is because the thread stays locked to the calling
+			// goroutine until this goroutine is done.
+			delay := 10 * time.Microsecond
+			var timer *time.Timer
+			for waiting.Load() {
+				if err := cancelfn(); err != nil {
+					panic(fmt.Errorf("Could not interrupt blocked lock call: %w", err))
+				}
+				if timer == nil {
+					timer = time.NewTimer(delay)
+					defer timer.Stop()
+				} else {
+					timer.Reset(delay)
+				}
 				select {
 				case <-done:
 					return
-				default:
+				case <-timer.C:
 				}
-
-				err := cancelfn()
-				switch {
-				case err != nil:
-					panic(fmt.Errorf("Could not interrupt blocked lock call: %w", err))
+				if delay < 10*time.Millisecond {
+					delay *= 2
 				}
-				return
 			}
 		}()
 
@@ -182,20 +211,27 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 		cancelchan <- func() error {
 			return lockInterrupt(thread)
 		}
+
+		waiting.Store(true)
+		defer waiting.Store(false)
 	}
 
 	for {
+		// We check ctx right before each lock call. A cancel that comes before
+		// the thread blocks then needs no interrupt. After an interrupt, this
+		// tells a cancel from a spurious wakeup.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		err := lock(f, flags)
 		switch {
 		case err == nil:
 			return nil
 		case err == errLockInterrupted:
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-				// This was a spurious wakeup. Retry the syscall.
-			}
+			continue
 		default:
 			return err
 		}
