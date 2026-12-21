@@ -13,7 +13,6 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
-	"time"
 )
 
 var (
@@ -195,8 +194,12 @@ func interruptibleLock(ctx context.Context, f OSFile, flags lockFlag) error {
 }
 
 // canceller interrupts a thread blocked in a lock call once the call's ctx is
-// done. We reuse cancellers across calls. This is because starting a
-// goroutine allocates.
+// done. Each blocking lock call starts its own, and the canceller's goroutine
+// returns with the call.
+//
+// Note that we can't reuse cancellers across calls. This is because a test
+// in a testing/synctest bubble may make the call, and a goroutine or channel
+// created in a bubble must not be used from outside it, or outlive it.
 //
 // jobs and done are unbuffered, and cancel receives from done exactly once
 // per job. So once the send on done returns, the canceller won't interrupt
@@ -205,7 +208,6 @@ type canceller struct {
 	jobs    chan cancelJob
 	done    chan struct{}
 	waiting atomic.Bool
-	timer   *time.Timer
 }
 
 type cancelJob struct {
@@ -213,17 +215,7 @@ type cancelJob struct {
 	thread threadID
 }
 
-// idleCancellers is a free list of cancellers. Its capacity bounds how many
-// goroutines stay blocked in run while no lock call needs them.
-var idleCancellers = make(chan *canceller, runtime.GOMAXPROCS(0))
-
 func getCanceller() *canceller {
-	select {
-	case c := <-idleCancellers:
-		return c
-	default:
-	}
-
 	c := &canceller{
 		jobs: make(chan cancelJob),
 		done: make(chan struct{}),
@@ -233,11 +225,7 @@ func getCanceller() *canceller {
 }
 
 func (c *canceller) release() {
-	select {
-	case idleCancellers <- c:
-	default:
-		close(c.jobs)
-	}
+	close(c.jobs)
 }
 
 func (c *canceller) start(ctx context.Context, thread threadID) {
@@ -269,35 +257,23 @@ func (c *canceller) cancel(job cancelJob) {
 	// has returned already.
 	//
 	// When it's set, the thread may not be in the lock call yet, and an
-	// interrupt delivered before the system call is lost. We resend it,
-	// backing off, until waiting clears.
+	// interrupt delivered before the system call is lost. So we resend it
+	// every so many yields until waiting clears.
+	//
+	// We yield rather than sleep on a timer. This is because inside a
+	// testing/synctest bubble, a timer only fires once every goroutine of the
+	// bubble is blocked, and a thread in a system call never is.
 	//
 	// Note that an interrupt after the lock call returned is harmless. This is
 	// because the thread stays locked to its goroutine until we receive from
 	// done.
-	delay := 10 * time.Microsecond
-	for c.waiting.Load() {
-		if err := lockInterrupt(job.thread); err != nil {
-			panic(fmt.Errorf("Could not interrupt blocked lock call: %w", err))
-		}
-		if c.timer == nil {
-			c.timer = time.NewTimer(delay)
-		} else {
-			c.timer.Reset(delay)
-		}
-		select {
-		case <-c.done:
-			// Under the timer semantics go 1.19 in go.mod selects, Reset
-			// doesn't discard a tick already in C.
-			if !c.timer.Stop() {
-				<-c.timer.C
+	for yields := 0; c.waiting.Load(); yields++ {
+		if yields%64 == 0 {
+			if err := lockInterrupt(job.thread); err != nil {
+				panic(fmt.Errorf("Could not interrupt blocked lock call: %w", err))
 			}
-			return
-		case <-c.timer.C:
 		}
-		if delay < 10*time.Millisecond {
-			delay *= 2
-		}
+		runtime.Gosched()
 	}
 	<-c.done
 }

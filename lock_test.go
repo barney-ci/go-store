@@ -287,63 +287,6 @@ func TestLockAllocs(t *testing.T) {
 			t.Fatalf("Lock allocated %v times per call", n)
 		}
 	})
-
-	t.Run("Contended", func(t *testing.T) {
-		if !systemHasInterruptibleLocks {
-			t.Skip("locks on this system cannot be interrupted")
-		}
-
-		if err := Lock(context.Background(), f1); err != nil {
-			t.Fatal(err)
-		}
-		defer Unlock(f1)
-
-		// Done allocates its channel on the first call. We call it on every
-		// ctx before measuring, and make one more ctx for AllocsPerRun's
-		// warm-up call. We call interruptibleLock, because Lock wraps
-		// ctx.Err in an *os.PathError, which allocates.
-		//
-		// Note that AllocsPerRun rounds down to whole allocations per run.
-		// So an allocation the runtime makes in a few of the runs doesn't
-		// show.
-		const runs = 1000
-		type cancelCtx struct {
-			ctx    context.Context
-			cancel context.CancelFunc
-		}
-		ctxs := make([]cancelCtx, runs+1)
-		for i := range ctxs {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			ctx.Done()
-			ctxs[i] = cancelCtx{ctx, cancel}
-		}
-
-		f := &cancelOnBlock{File: f2, cancels: make(chan context.CancelFunc)}
-		defer close(f.cancels)
-		go func() {
-			for cancel := range f.cancels {
-				cancel()
-			}
-		}()
-
-		var i int
-		n := testing.AllocsPerRun(runs, func() {
-			f.calls = 0
-			f.cancel = ctxs[i].cancel
-			err := interruptibleLock(ctxs[i].ctx, f, lockExcl|lockBlock)
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("Lock returned %v instead of %v", err, context.Canceled)
-			}
-			if f.calls < blockingFd() {
-				t.Fatalf("Lock did not block")
-			}
-			i++
-		})
-		if n != 0 {
-			t.Fatalf("Lock allocated %v times per call", n)
-		}
-	})
 }
 
 func BenchmarkLock(b *testing.B) {
